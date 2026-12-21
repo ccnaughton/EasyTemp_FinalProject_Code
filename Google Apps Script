@@ -1,0 +1,208 @@
+function doGet(e) {
+
+  const sheet = SpreadsheetApp
+    .getActiveSpreadsheet()
+    .getSheetByName("sensor_data");
+
+  if (!sheet) {
+    return ContentService.createTextOutput("ERROR:sheet missing");
+  }
+
+  const action = String(e.parameter.action || "");
+  const node = String(e.parameter.node || "");
+
+  // Determine which column belongs to each node
+  let column;
+
+  if (node === "Node1") {
+    column = 2;
+  } else if (node === "Node2") {
+    column = 3;
+  } else {
+    return ContentService.createTextOutput("ERROR:unknown node");
+  }
+
+  // 10-minute time intervals
+  const intervalMs = 30 * 1000;
+
+ // Temp upload
+
+  if (action === "upload") {
+
+    const rawTemp = e.parameter.tempF;
+    const tempF = Number(rawTemp);
+
+    if (rawTemp === undefined ||
+        rawTemp === "" ||
+        !Number.isFinite(tempF)) {
+      return ContentService.createTextOutput("ERROR:invalid temperature");
+    }
+
+    // Calculate current 10-minute interval
+    const currentBucket =
+      Math.floor(Date.now() / intervalMs);
+
+    const timestamp =
+      new Date(currentBucket * intervalMs);
+
+    const lock = LockService.getScriptLock();
+
+    if (!lock.tryLock(10000)) {
+      return ContentService.createTextOutput("ERROR:busy");
+    }
+
+    try {
+
+      let targetRow = -1;
+      const lastRow = sheet.getLastRow();
+
+      if (lastRow >= 2) {
+
+        const times = sheet.getRange(
+          2, 1, lastRow - 1, 1
+        ).getValues();
+
+        // Find a row belonging to the same interval
+        for (let i = times.length - 1; i >= 0; i--) {
+
+          const savedTime = times[i][0];
+
+          if (savedTime instanceof Date) {
+
+            const savedBucket = Math.floor(
+              savedTime.getTime() / intervalMs
+            );
+
+            if (savedBucket === currentBucket) {
+              targetRow = i + 2;
+              break;
+            }
+          }
+        }
+      }
+
+      // If no matching interval exists, create a row
+      if (targetRow === -1) {
+        targetRow = sheet.getLastRow() + 1;
+        sheet.getRange(targetRow, 1)
+             .setValue(timestamp);
+      }
+
+      // Write temperature in correct node column
+      sheet.getRange(targetRow, column)
+           .setValue(tempF);
+
+    } finally {
+      lock.releaseLock();
+    }
+
+    return ContentService.createTextOutput("SAVED");
+  }
+
+  // ==================================================
+  // RETRIEVE LATEST NODE TEMPERATURE
+  // ==================================================
+
+  if (action === "latest") {
+
+    const lastRow = sheet.getLastRow();
+
+    if (lastRow < 2) {
+      return ContentService.createTextOutput("NO_DATA");
+    }
+
+    const values = sheet.getRange(
+      2, column, lastRow - 1, 1
+    ).getValues();
+
+    for (let i = values.length - 1; i >= 0; i--) {
+
+      const value = values[i][0];
+
+      if (value !== "" &&
+          value !== null &&
+          Number.isFinite(Number(value))) {
+
+        return ContentService.createTextOutput(
+          "TEMP:" + Number(value).toFixed(2)
+        );
+      }
+    }
+
+    return ContentService.createTextOutput("NO_DATA");
+  }
+
+  // ==================================================
+  // RETRIEVE ALL OTHER NODE TEMPERATURES
+  // ==================================================
+
+  if (action === "all") {
+
+    const lastRow = sheet.getLastRow();
+    const lastColumn = sheet.getLastColumn();
+
+    if (lastRow < 2 || lastColumn < 2) {
+      return ContentService.createTextOutput("NO_DATA");
+    }
+
+    const headers = sheet.getRange(
+      1, 1, 1, lastColumn
+    ).getValues()[0];
+
+    const data = sheet.getRange(
+      2, 1, lastRow - 1, lastColumn
+    ).getValues();
+
+    const results = [];
+    const now = Date.now();
+
+    // Check every node column
+    for (let col = 1; col < lastColumn; col++) {
+
+      const remoteID = String(headers[col]).trim();
+
+      // Skip empty headers and the requesting node
+      if (remoteID === "" || remoteID === node) {
+        continue;
+      }
+
+      // Find the latest valid temperature
+      for (let row = data.length - 1; row >= 0; row--) {
+
+        const value = data[row][col];
+        const timestamp = data[row][0];
+
+        if (value !== "" &&
+            value !== null &&
+            Number.isFinite(Number(value)) &&
+            timestamp instanceof Date) {
+
+          const ageSeconds = Math.max(
+            0,
+            Math.floor(
+              (now - timestamp.getTime()) / 1000
+            )
+          );
+
+          results.push(
+            remoteID + "," +
+            Number(value).toFixed(2) + "," +
+            ageSeconds
+          );
+
+          break;
+        }
+      }
+    }
+
+    if (results.length === 0) {
+      return ContentService.createTextOutput("NO_DATA");
+    }
+
+    return ContentService.createTextOutput(
+      results.join("|")
+    );
+  }
+
+  return ContentService.createTextOutput("ERROR:unknown action");
+}
